@@ -3,6 +3,7 @@ const router = express.Router();
 const { getDb } = require('../db');
 const { ObjectId } = require("mongodb");
 const { verifyToken } = require('../middlewares');
+const { ai, MODEL } = require('../gemini');
 
 /**
  * POST /recipes
@@ -206,6 +207,228 @@ router.delete('/:id', verifyToken, async (req, res) => {
         res.json({ message: 'Recipe deleted successfully' });
     } catch (error) {
         res.status(500).json({ message: 'Error deleting recipe', error: error.message });
+    }
+});
+
+router.get("/ai/recipe-search", async function (req, res) {
+    try {
+        const q = req.query.q;
+
+        if (!q) {
+            return res.status(400).json({
+                error: "Please provide a query (?q=...)"
+            });
+        }
+
+        // ====================================================
+        // UPDATED AI SCHEMA (AI RETURNS TAG NAMES, NOT OIDs)
+        // ====================================================
+        const prompt = `
+You are a data-extraction assistant.
+Convert the user's food description into a structured MongoDB search object.
+
+Follow this JSON Schema exactly:
+
+{
+  "type": "object",
+  "properties": {
+    "cuisine": { "type": ["string", "null"] },
+    "tags": { "type": "array", "items": { "type": "string" } },
+    "ingredients": { "type": "array", "items": { "type": "string" } },
+    "nameKeywords": { "type": "array", "items": { "type": "string" } },
+    "descriptionKeywords": { "type": "array", "items": { "type": "string" } },
+    "cookingTime": { "type": ["string", "null"] }
+  },
+  "required": [
+    "cuisine",
+    "tags",
+    "ingredients",
+    "nameKeywords",
+    "descriptionKeywords",
+    "cookingTime"
+  ]
+}
+
+Rules:
+- All fields must be present.
+- Use null for missing cuisine or cookingTime.
+- Use empty arrays when nothing is detected.
+- "tags" must be tag NAMES (not ObjectIds).
+- Output JSON only with no explanations with no code fences
+
+User query: "${q}"
+`;
+
+   
+        const aiResponse = await ai.models.generateContent({
+            model: MODEL,
+            contents: prompt,
+            responseMimeType: "application/json"
+        });  
+
+        let text = aiResponse.text;
+        
+        // remove code fences, if any
+        text = text.replace(/```json/g, "").replace(/```/g, "");      
+
+        let search;
+        try {
+            search = JSON.parse(text);
+        } catch (e) {
+            console.error("AI returned invalid JSON:", text);
+            return res.status(500).json({ error: "AI returned invalid JSON" });
+        }
+
+        // =========================================
+        // Convert tag NAMES → ObjectIds
+        // (tags collection stores tag labels)
+        // =========================================
+        let tagIds = [];
+        const db = getDb();
+        if (search.tags?.length > 0) {
+            const tagDocs = await db.collection("tags")
+                .find({
+                    name: { $in: search.tags.map(t => new RegExp(`^${t}$`, "i")) }
+                })
+                .toArray();
+
+            tagIds = tagDocs.map(t => t._id);
+        }
+
+        // =========================================
+        // BUILD AGGREGATION PIPELINE
+        // =========================================
+        const pipeline = [];
+
+        // 1. Full-text search
+        pipeline.push({
+            $match: {
+                $text: { $search: q }
+            }
+        });
+
+        // 2. Lookup actual tag names (join)
+        pipeline.push({
+            $lookup: {
+                from: "tags",
+                localField: "tags",
+                foreignField: "_id",
+                as: "tagObjects"
+            }
+        });
+
+        // 3. Add score and project fields
+        pipeline.push({
+            $project: {
+                score: { $meta: "textScore" },
+                name: 1,
+                ingredients: 1,
+                cuisine: 1,
+                cooking_duration: 1,
+                difficulty: 1,
+                image_url: 1,
+                steps: 1,
+                description: 1,
+                user_id: 1,
+                tags: 1,
+                tagObjects: 1
+            }
+        });
+
+        // =========================================
+        // APPLY AI FILTERS
+        // =========================================
+
+        // Cuisine
+        if (search.cuisine) {
+            pipeline.push({
+                $match: {
+                    "cuisine.name": {
+                        $regex: search.cuisine,
+                        $options: "i"
+                    }
+                }
+            });
+        }
+
+        // Tag name filtering (after lookup)
+        if (search.tags?.length > 0 && tagIds.length > 0) {
+            pipeline.push({
+                $match: {
+                    tagObjects: {
+                        $elemMatch: {
+                            _id: { $in: tagIds }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Ingredients
+        if (search.ingredients?.length > 0) {
+            pipeline.push({
+                $match: {
+                    ingredients: {
+                        $in: search.ingredients.map(i => new RegExp(i, "i"))
+                    }
+                }
+            });
+        }
+
+        // Name keywords
+        if (search.nameKeywords?.length > 0) {
+            const pattern = search.nameKeywords.join("|");
+            pipeline.push({
+                $match: {
+                    name: { $regex: pattern, $options: "i" }
+                }
+            });
+        }
+
+        // Description keywords
+        if (search.descriptionKeywords?.length > 0) {
+            const pattern = search.descriptionKeywords.join("|");
+            pipeline.push({
+                $match: {
+                    description: { $regex: pattern, $options: "i" }
+                }
+            });
+        }
+
+        // Cooking time
+        if (search.cookingTime) {
+            pipeline.push({
+                $match: {
+                    cooking_duration: {
+                        $regex: search.cookingTime,
+                        $options: "i"
+                    }
+                }
+            });
+        }
+
+        // 4. Sort by full-text score
+        pipeline.push({
+            $sort: { score: { $meta: "textScore" } }
+        });
+
+        // =========================================
+        // RUN THE PIPELINE
+        // =========================================
+        const docs = await db.collection("recipes")
+            .aggregate(pipeline)
+            .toArray();
+
+        res.json({
+            queryAnalyzed: search,
+            results: docs
+        });
+
+    } catch (err) {
+        console.error("AI search error:", err);
+        res.status(500).json({
+            error: "Server error performing AI search"
+        });
     }
 });
 
