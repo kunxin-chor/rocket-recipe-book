@@ -300,13 +300,6 @@ User query: "${q}"
         // =========================================
         const pipeline = [];
 
-        // 1. Full-text search
-        pipeline.push({
-            $match: {
-                $text: { $search: q }
-            }
-        });
-
         // 2. Lookup actual tag names (join)
         pipeline.push({
             $lookup: {
@@ -320,7 +313,6 @@ User query: "${q}"
         // 3. Add score and project fields
         pipeline.push({
             $project: {
-                score: { $meta: "textScore" },
                 name: 1,
                 ingredients: 1,
                 cuisine: 1,
@@ -336,29 +328,27 @@ User query: "${q}"
         });
 
         // =========================================
-        // APPLY AI FILTERS
+        // APPLY AI FILTERS (LENIENT, VIA $or)
         // =========================================
+
+        const aiFilters = [];
 
         // Cuisine
         if (search.cuisine) {
-            pipeline.push({
-                $match: {
-                    "cuisine.name": {
-                        $regex: search.cuisine,
-                        $options: "i"
-                    }
+            aiFilters.push({
+                "cuisine.name": {
+                    $regex: search.cuisine,
+                    $options: "i"
                 }
             });
         }
 
-        // Tag name filtering (after lookup)
+        // Tag name filtering (after lookup) - any matching tag
         if (search.tags?.length > 0 && tagIds.length > 0) {
-            pipeline.push({
-                $match: {
-                    tagObjects: {
-                        $elemMatch: {
-                            _id: { $in: tagIds }
-                        }
+            aiFilters.push({
+                tagObjects: {
+                    $elemMatch: {
+                        _id: { $in: tagIds }
                     }
                 }
             });
@@ -366,11 +356,9 @@ User query: "${q}"
 
         // Ingredients
         if (search.ingredients?.length > 0) {
-            pipeline.push({
-                $match: {
-                    ingredients: {
-                        $in: search.ingredients.map(i => new RegExp(i, "i"))
-                    }
+            aiFilters.push({
+                ingredients: {
+                    $in: search.ingredients.map(i => new RegExp(i, "i"))
                 }
             });
         }
@@ -378,38 +366,41 @@ User query: "${q}"
         // Name keywords
         if (search.nameKeywords?.length > 0) {
             const pattern = search.nameKeywords.join("|");
-            pipeline.push({
-                $match: {
-                    name: { $regex: pattern, $options: "i" }
-                }
+            aiFilters.push({
+                name: { $regex: pattern, $options: "i" }
             });
         }
 
         // Description keywords
         if (search.descriptionKeywords?.length > 0) {
             const pattern = search.descriptionKeywords.join("|");
-            pipeline.push({
-                $match: {
-                    description: { $regex: pattern, $options: "i" }
-                }
+            aiFilters.push({
+                description: { $regex: pattern, $options: "i" }
             });
         }
 
         // Cooking time
         if (search.cookingTime) {
+            aiFilters.push({
+                cooking_duration: {
+                    $regex: search.cookingTime,
+                    $options: "i"
+                }
+            });
+        }
+
+        // Combine all AI filters into a single, lenient $match
+        if (aiFilters.length > 0) {
             pipeline.push({
                 $match: {
-                    cooking_duration: {
-                        $regex: search.cookingTime,
-                        $options: "i"
-                    }
+                    $or: aiFilters
                 }
             });
         }
 
         // 4. Sort by full-text score
         pipeline.push({
-            $sort: { score: { $meta: "textScore" } }
+            $sort: { name: 1 }
         });
 
         // =========================================
