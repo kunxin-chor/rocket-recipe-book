@@ -395,15 +395,14 @@ User query: "${q}"
 
         const aiFilters = [];
 
-        // Cuisine (handle string or array of cuisines)
+        // Cuisine (handle string or array of cuisines) - array membership, no regex
         if (search.cuisine) {
-            const cuisinePattern = toRegexPattern(search.cuisine);
+            const cuisinesArray = toStringArray(search.cuisine);
 
-            if (cuisinePattern) {
+            if (cuisinesArray.length > 0) {
                 aiFilters.push({
                     "cuisine.name": {
-                        $regex: cuisinePattern,
-                        $options: "i"
+                        $in: cuisinesArray
                     }
                 });
             }
