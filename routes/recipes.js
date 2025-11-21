@@ -220,12 +220,55 @@ router.get("/ai/recipe-search", async function (req, res) {
             });
         }
 
+        const db = getDb();
+
+        // Read all cuisines, tags, and difficulties (assumed small lists)
+        const [cuisineDocs, tagDocsForPrompt, difficultyValues] = await Promise.all([
+            db.collection("cuisine").find({}).project({ name: 1 }).toArray(),
+            db.collection("tags").find({}).project({ name: 1 }).toArray(),
+            db.collection("recipes").distinct("difficulty")
+        ]);
+
+        const cuisineNames = cuisineDocs.map(c => c.name).filter(Boolean);
+        const tagNames = tagDocsForPrompt.map(t => t.name).filter(Boolean);
+        const difficulties = (difficultyValues || []).filter(Boolean);
+
         // ====================================================
         // UPDATED AI SCHEMA (AI RETURNS TAG NAMES, NOT OIDs)
         // ====================================================
         const prompt = `
 You are a data-extraction assistant.
 Convert the user's food description into a structured MongoDB search object.
+
+Here are the existing options in the database:
+- Available cuisines: [${cuisineNames.join(", ")}]
+- Available tags: [${tagNames.join(", ")}]
+- Available difficulties: [${difficulties.join(", ")}]
+
+You MUST actively reason over these lists when deciding what to output.
+When the user mentions a broad region or category (for example, "Asian food" or "Western food"), you must:
+- Look at the available cuisines and pick one or more specific cuisines that belong to that region (e.g. Japanese, Chinese, Thai, Indian, Korean for "Asian" if they are present in the list).
+- Optionally also include the region word itself (e.g. "Asian") in tags or descriptionKeywords if it is helpful.
+- Prefer recall: it is better to include several plausible cuisines/tags from the lists than to omit a reasonable match.
+
+For example, if the user says "I want Asian food", you could output:
+{
+  "cuisine": "Japanese",
+  "tags": ["Asian", "Sushi"],
+  "ingredients": [...],
+  "nameKeywords": [...],
+  "descriptionKeywords": [...],
+  "cookingTime": [...]
+}
+or
+{
+  "cuisine": ["Chinese", "Thai"],
+  "tags": ["Asian", "Noodle"],
+  "ingredients": [...],
+  "nameKeywords": [...],
+  "descriptionKeywords": [...],
+  "cookingTime": [...]
+}
 
 Follow this JSON Schema exactly:
 
@@ -254,12 +297,14 @@ Rules:
 - Use null for missing cuisine or cookingTime.
 - Use empty arrays when nothing is detected.
 - "tags" must be tag NAMES (not ObjectIds).
-- Output JSON only with no explanations with no code fences
+- You MUST output a single JSON object only.
+- Do NOT include any explanations, comments, or surrounding text.
+- Do NOT wrap the JSON in code fences or backticks.
 
 User query: "${q}"
 `;
 
-   
+   console.log(prompt);
         const aiResponse = await ai.models.generateContent({
             model: MODEL,
             contents: prompt,
@@ -267,7 +312,7 @@ User query: "${q}"
         });  
 
         let text = aiResponse.text;
-        
+        console.log(text);
         // remove code fences, if any
         text = text.replace(/```json/g, "").replace(/```/g, "");      
 
@@ -284,7 +329,6 @@ User query: "${q}"
         // (tags collection stores tag labels)
         // =========================================
         let tagIds = [];
-        const db = getDb();
         if (search.tags?.length > 0) {
             const tagDocs = await db.collection("tags")
                 .find({
@@ -331,16 +375,38 @@ User query: "${q}"
         // APPLY AI FILTERS (LENIENT, VIA $or)
         // =========================================
 
+        // Helper to normalize a value that may be a string or array of strings
+        const toStringArray = (value) => {
+            if (!value) return [];
+            return Array.isArray(value) ? value.filter(Boolean) : [value].filter(Boolean);
+        };
+
+        // Helper to build a regex alternation pattern from a string or array of strings
+        const toRegexPattern = (value) => {
+            const arr = toStringArray(value);
+            return arr.length > 0 ? arr.join("|") : "";
+        };
+
+        // Helper to build an array of case-insensitive regexes from a string or array of strings
+        const toRegexArray = (value) => {
+            const arr = toStringArray(value);
+            return arr.map((v) => new RegExp(v, "i"));
+        };
+
         const aiFilters = [];
 
-        // Cuisine
+        // Cuisine (handle string or array of cuisines)
         if (search.cuisine) {
-            aiFilters.push({
-                "cuisine.name": {
-                    $regex: search.cuisine,
-                    $options: "i"
-                }
-            });
+            const cuisinePattern = toRegexPattern(search.cuisine);
+
+            if (cuisinePattern) {
+                aiFilters.push({
+                    "cuisine.name": {
+                        $regex: cuisinePattern,
+                        $options: "i"
+                    }
+                });
+            }
         }
 
         // Tag name filtering (after lookup) - any matching tag
@@ -354,39 +420,52 @@ User query: "${q}"
             });
         }
 
-        // Ingredients
-        if (search.ingredients?.length > 0) {
-            aiFilters.push({
-                ingredients: {
-                    $in: search.ingredients.map(i => new RegExp(i, "i"))
-                }
-            });
+        // Ingredients (single string or array of strings)
+        if (search.ingredients) {
+            const ingredientRegexes = toRegexArray(search.ingredients);
+
+            if (ingredientRegexes.length > 0) {
+                aiFilters.push({
+                    ingredients: {
+                        $in: ingredientRegexes
+                    }
+                });
+            }
         }
 
-        // Name keywords
-        if (search.nameKeywords?.length > 0) {
-            const pattern = search.nameKeywords.join("|");
-            aiFilters.push({
-                name: { $regex: pattern, $options: "i" }
-            });
+        // Name keywords (single string or array)
+        if (search.nameKeywords) {
+            const pattern = toRegexPattern(search.nameKeywords);
+
+            if (pattern) {
+                aiFilters.push({
+                    name: { $regex: pattern, $options: "i" }
+                });
+            }
         }
 
-        // Description keywords
-        if (search.descriptionKeywords?.length > 0) {
-            const pattern = search.descriptionKeywords.join("|");
-            aiFilters.push({
-                description: { $regex: pattern, $options: "i" }
-            });
+        // Description keywords (single string or array)
+        if (search.descriptionKeywords) {
+            const pattern = toRegexPattern(search.descriptionKeywords);
+
+            if (pattern) {
+                aiFilters.push({
+                    description: { $regex: pattern, $options: "i" }
+                });
+            }
         }
 
-        // Cooking time
+        // Cooking time (single string or array)
         if (search.cookingTime) {
-            aiFilters.push({
-                cooking_duration: {
-                    $regex: search.cookingTime,
-                    $options: "i"
-                }
-            });
+            const pattern = toRegexPattern(search.cookingTime);
+
+            if (pattern) {
+                aiFilters.push({
+                    cooking_duration: {
+                        $regex: pattern,
+                        $options: "i" }
+                });
+            }
         }
 
         // Combine all AI filters into a single, lenient $match
