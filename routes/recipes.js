@@ -304,7 +304,7 @@ Rules:
 User query: "${q}"
 `;
 
-   console.log(prompt);
+
         const aiResponse = await ai.models.generateContent({
             model: MODEL,
             contents: prompt,
@@ -420,14 +420,14 @@ User query: "${q}"
             });
         }
 
-        // Ingredients (single string or array of strings)
+        // Ingredients (single string or array of strings) - array membership, no regex
         if (search.ingredients) {
-            const ingredientRegexes = toRegexArray(search.ingredients);
+            const ingredientsArray = toStringArray(search.ingredients);
 
-            if (ingredientRegexes.length > 0) {
+            if (ingredientsArray.length > 0) {
                 aiFilters.push({
                     ingredients: {
-                        $in: ingredientRegexes
+                        $in: ingredientsArray
                     }
                 });
             }
