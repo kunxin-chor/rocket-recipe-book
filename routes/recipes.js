@@ -222,32 +222,77 @@ router.get("/ai/recipe-search", async function (req, res) {
 
         const db = getDb();
 
-        // Read all cuisines, tags, and difficulties (assumed small lists)
-        const [cuisineDocs, tagDocsForPrompt, difficultyValues] = await Promise.all([
-            db.collection("cuisine").find({}).project({ name: 1 }).toArray(),
-            db.collection("tags").find({}).project({ name: 1 }).toArray(),
+        // ====================================================
+        // STEP 1: Generate embedding for user's query
+        // ====================================================
+        const EMBEDDING_MODEL = 'gemini-embedding-001';
+        let queryEmbedding;
+        try {
+            const embeddingResult = await ai.models.embedContent({
+                model: EMBEDDING_MODEL,
+                contents: q
+            });
+            // Extract the values array from the embedding result
+            console.log(embeddingResult.embeddings[0].values)
+            queryEmbedding = embeddingResult.embeddings[0].values;
+        } catch (error) {
+            console.error("Error generating query embedding:", error);
+            return res.status(500).json({ error: "Failed to generate query embedding" });
+        }
+
+        // ====================================================
+        // STEP 2: Use $vectorSearch to find relevant cuisines and tags
+        // ====================================================
+        const [relevantCuisines, relevantTags, difficultyValues] = await Promise.all([
+            db.collection("cuisine").aggregate([
+                {
+                    $vectorSearch: {
+                        index: "cuisine_vector_index",
+                        path: "embedding.values",
+                        queryVector: queryEmbedding,
+                        numCandidates: 20,
+                        limit: 5
+                    }
+                },
+                { $project: { name: 1, score: { $meta: "vectorSearchScore" } } }
+            ]).toArray(),
+            db.collection("tags").aggregate([
+                {
+                    $vectorSearch: {
+                        index: "tag_vector_index",
+                        path: "embedding.values",
+                        queryVector: queryEmbedding,
+                        numCandidates: 30,
+                        limit: 8
+                    }
+                },
+                { $project: { name: 1, score: { $meta: "vectorSearchScore" } } }
+            ]).toArray(),
             db.collection("recipes").distinct("difficulty")
         ]);
-
-        const cuisineNames = cuisineDocs.map(c => c.name).filter(Boolean);
-        const tagNames = tagDocsForPrompt.map(t => t.name).filter(Boolean);
+        console.log("relevantCuisines:", relevantCuisines);
+        console.log("relevantTags:", relevantTags);
+        console.log("difficultyValues:", difficultyValues);
+        const cuisineNames = relevantCuisines.map(c => c.name).filter(Boolean);
+        const tagNames = relevantTags.map(t => t.name).filter(Boolean);
         const difficulties = (difficultyValues || []).filter(Boolean);
 
         // ====================================================
-        // UPDATED AI SCHEMA (AI RETURNS TAG NAMES, NOT OIDs)
+        // STEP 3: Build AI prompt with vector-search-filtered options
         // ====================================================
         const prompt = `
 You are a data-extraction assistant.
 Convert the user's food description into a structured MongoDB search object.
 
-Here are the existing options in the database:
-- Available cuisines: [${cuisineNames.join(", ")}]
-- Available tags: [${tagNames.join(", ")}]
+Based on semantic similarity to the user's query, here are the MOST RELEVANT options from the database:
+- Most relevant cuisines: [${cuisineNames.join(", ")}]
+- Most relevant tags: [${tagNames.join(", ")}]
 - Available difficulties: [${difficulties.join(", ")}]
 
+These cuisines and tags were pre-selected using vector similarity search, so they are already highly relevant to the user's query.
 You MUST actively reason over these lists when deciding what to output.
 When the user mentions a broad region or category (for example, "Asian food" or "Western food"), you must:
-- Look at the available cuisines and pick one or more specific cuisines that belong to that region (e.g. Japanese, Chinese, Thai, Indian, Korean for "Asian" if they are present in the list).
+- Look at the relevant cuisines and pick one or more specific cuisines that belong to that region (e.g. Japanese, Chinese, Thai, Indian, Korean for "Asian" if they are present in the list).
 - Optionally also include the region word itself (e.g. "Asian") in tags or descriptionKeywords if it is helpful.
 - Prefer recall: it is better to include several plausible cuisines/tags from the lists than to omit a reasonable match.
 
@@ -443,6 +488,10 @@ User query: "${q}"
             .toArray();
 
         res.json({
+            vectorSearchResults: {
+                cuisines: relevantCuisines,
+                tags: relevantTags
+            },
             queryAnalyzed: search,
             results: docs
         });
