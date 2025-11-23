@@ -340,38 +340,6 @@ User query: "${q}"
         }
 
         // =========================================
-        // BUILD AGGREGATION PIPELINE
-        // =========================================
-        const pipeline = [];
-
-        // 2. Lookup actual tag names (join)
-        pipeline.push({
-            $lookup: {
-                from: "tags",
-                localField: "tags",
-                foreignField: "_id",
-                as: "tagObjects"
-            }
-        });
-
-        // 3. Add score and project fields
-        pipeline.push({
-            $project: {
-                name: 1,
-                ingredients: 1,
-                cuisine: 1,
-                cooking_duration: 1,
-                difficulty: 1,
-                image_url: 1,
-                steps: 1,
-                description: 1,
-                user_id: 1,
-                tags: 1,
-                tagObjects: 1
-            }
-        });
-
-        // =========================================
         // APPLY AI FILTERS (LENIENT, VIA $or)
         // =========================================
 
@@ -408,14 +376,10 @@ User query: "${q}"
             }
         }
 
-        // Tag name filtering (after lookup) - any matching tag
+        // Tag name filtering - any matching tag in recipe.tags
         if (search.tags?.length > 0 && tagIds.length > 0) {
             aiFilters.push({
-                tagObjects: {
-                    $elemMatch: {
-                        _id: { $in: tagIds }
-                    }
-                }
+                "tags._id": { $in: tagIds }
             });
         }
 
@@ -467,25 +431,15 @@ User query: "${q}"
             }
         }
 
-        // Combine all AI filters into a single, lenient $match
-        if (aiFilters.length > 0) {
-            pipeline.push({
-                $match: {
-                    $or: aiFilters
-                }
-            });
-        }
-
-        // 4. Sort by full-text score
-        pipeline.push({
-            $sort: { name: 1 }
-        });
+        // Combine all AI filters into a single, lenient $or query
+        const query = aiFilters.length > 0 ? { $or: aiFilters } : {};
 
         // =========================================
-        // RUN THE PIPELINE
+        // RUN THE QUERY USING find()
         // =========================================
         const docs = await db.collection("recipes")
-            .aggregate(pipeline)
+            .find(query)
+            .sort({ name: 1 })
             .toArray();
 
         res.json({

@@ -1,8 +1,9 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
-const { MongoClient, ObjectId } = require('mongodb');
+const { ObjectId } = require('mongodb');
 const bcrypt = require('bcrypt');
+const { connectToMongoDB, getDb } = require('./db');
 
 const DATA_DIR = path.join(__dirname, 'data');
 const FILES = [
@@ -13,11 +14,11 @@ const FILES = [
   { file: 'reviews.json', collection: 'reviews' }
 ];
 
-const MONGO_URL = process.env.MONGO_URI;
+const MONGO_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017';
 const MONGO_DB = process.env.MONGO_DB;
 
-if (!MONGO_URL || !MONGO_DB) {
-  console.error('Please set MONGO_URL and MONGO_DB in your .env file');
+if (!MONGO_URI || !MONGO_DB) {
+  console.error('Please set MONGODB_URI and MONGO_DB in your .env file');
   process.exit(1);
 }
 
@@ -54,10 +55,9 @@ async function importCollection(db, collectionName, data) {
 }
 
 async function main() {
-  const client = new MongoClient(MONGO_URL, { useUnifiedTopology: true });
   try {
-    await client.connect();
-    const db = client.db(MONGO_DB);
+    await connectToMongoDB(MONGO_URI, MONGO_DB);
+    const db = getDb();
     for (const { file, collection } of FILES) {
       const filePath = path.join(DATA_DIR, file);
       if (!fs.existsSync(filePath)) {
@@ -79,8 +79,6 @@ async function main() {
     console.log('All data imported successfully!');
   } catch (err) {
     console.error('Import failed:', err);
-  } finally {
-    await client.close();
   }
 }
 

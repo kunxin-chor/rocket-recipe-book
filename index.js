@@ -1,3 +1,4 @@
+require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
@@ -6,6 +7,14 @@ const { ObjectId } = require("mongodb");
 
 const app = express();
 const port = 3000;
+
+const MONGO_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017';
+const MONGO_DB = process.env.MONGO_DB;
+
+if (!MONGO_URI || !MONGO_DB) {
+    console.error('Please set MONGODB_URI and MONGO_DB in your .env file');
+    process.exit(1);
+}
 
 // Use CORS middleware
 app.use(cors());
@@ -17,7 +26,7 @@ const cuisineRouter = require('./routes/cuisine');
 
 async function main() {
     try {
-        await connectToMongoDB();
+        await connectToMongoDB(MONGO_URI, MONGO_DB);
 
 
         app.use('/recipes', require('./routes/recipes'));

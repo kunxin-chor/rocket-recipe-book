@@ -1,11 +1,9 @@
 const { MongoClient, ServerApiVersion } = require('mongodb');
-require('dotenv').config();
 
 let client = null;
+let dbInstance = null;
 
-const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017';
-
-async function connectToMongoDB() {
+async function connectToMongoDB(uri, dbName) {
   if (client) {
     return client;
   }
@@ -20,12 +18,13 @@ async function connectToMongoDB() {
 
   await client.connect();
   console.log('Connected to MongoDB');
+  dbInstance = client.db(dbName);
   
   return client;
 }
 
 function getDb() {
-    return client.db(process.env.MONGO_DB);
+    return dbInstance;
 }
 
 module.exports = { connectToMongoDB , getDb };
