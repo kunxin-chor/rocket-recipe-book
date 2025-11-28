@@ -5,6 +5,42 @@ const { ObjectId } = require("mongodb");
 const { verifyToken } = require('../middlewares');
 const { ai, MODEL } = require('../gemini');
 
+function buildRecipeSearchQuery({ tagIds, cuisines, ingredients, name }) {
+    const query = {};
+
+    if (Array.isArray(tagIds) && tagIds.length > 0) {
+        query.tags = {
+            $in: tagIds.map(tag => tag instanceof ObjectId ? tag : new ObjectId(tag))
+        };
+    }
+
+    if (Array.isArray(cuisines) && cuisines.length > 0) {
+        query['cuisine.name'] = { $in: cuisines };
+    }
+
+    if (ingredients) {
+        const list = Array.isArray(ingredients)
+            ? ingredients
+            : ingredients.split(",");
+
+        const patterns = list
+            .map(i => i && i.toString().trim())
+            .filter(i => i)
+            .map(i => new RegExp(i, "i"));
+
+        if (patterns.length > 0) {
+            query.ingredients = { $in: patterns };
+        }
+    }
+
+    if (name) {
+        query.name = { $regex: name, $options: 'i' };
+    }
+
+
+    return query;
+}
+
 /**
  * POST /recipes
  *
@@ -81,20 +117,54 @@ router.get('/', async (req, res) => {
     try {
         const db = getDb();
 
-        const recipes = await db.collection('recipes').find({}).toArray();
+        // Map query params into structured search options for buildRecipeSearchQuery
+        const { tags, cuisine, ingredients, name } = req.query;
+
+        const tagIds = tags
+            ? tags.split(',').map(t => t && t.trim()).filter(Boolean)
+            : [];
+
+        const cuisines = cuisine
+            ? cuisine.split(',').map(c => c && c.trim()).filter(Boolean)
+            : [];
+
+        const query = buildRecipeSearchQuery({
+            tagIds,
+            cuisines,
+            ingredients,
+            name
+        });
+
+        const recipes = await db.collection('recipes').find(query).toArray();
 
         // Get all tags and cuisines
-        const tags = await db.collection('tags').find({}).toArray();
-        const cuisines = await db.collection('cuisine').find({}).toArray();
+        const allTags = await db.collection('tags').find({}).toArray();
+        const allCuisines = await db.collection('cuisine').find({}).toArray();
 
-        const tagMap = new Map(tags.map(tag => [tag._id.toString(), tag]));
-        const cuisineMap = new Map(cuisines.map(cuisine => [cuisine._id.toString(), cuisine]));
+        const tagMap = new Map(allTags.map(tag => [tag._id.toString(), tag]));
+        const cuisineMap = new Map(allCuisines.map(cuisine => [cuisine._id.toString(), cuisine]));
 
         recipes.forEach(recipe => {
             // Populate tags as array of {_id, name}
-            recipe.tags = Array.isArray(recipe.tags) ? recipe.tags.map(tagId => tagMap.get(tagId.toString()) || tagId) : [];
+            if (Array.isArray(recipe.tags)) {
+                recipe.tags = recipe.tags.map(tagId => {
+                    const tagKey = tagId && tagId.toString ? tagId.toString() : String(tagId);
+                    const foundTag = tagMap.get(tagKey);
+                    return { _id: foundTag._id, name: foundTag.name } || tagId;
+                });
+            } else {
+                recipe.tags = [];
+            }
+
             // Populate cuisine as {_id, name}
-            recipe.cuisine = recipe.cuisine && cuisineMap.get(recipe.cuisine.toString()) ? cuisineMap.get(recipe.cuisine.toString()) : recipe.cuisine;
+            if (recipe.cuisine) {
+                const cuisineKey = recipe.cuisine && recipe.cuisine.toString ? recipe.cuisine.toString() : String(recipe.cuisine);
+                const foundCuisine = cuisineMap.get(cuisineKey);
+
+                if (foundCuisine) {
+                    recipe.cuisine = foundCuisine;
+                }
+            }
         });
 
         res.json(recipes);
@@ -104,9 +174,11 @@ router.get('/', async (req, res) => {
 });
 
 // Get a single recipe by ID
+// note: tags must be tagIDs, not strings
 router.get('/:id', async (req, res) => {
     try {
-       
+
+
         // test if valid ObjectId
         if (!ObjectId.isValid(req.params.id)) {
             return res.status(400).json({ message: 'Invalid ID' });
@@ -121,8 +193,8 @@ router.get('/:id', async (req, res) => {
         }
 
         // Ensure tags are returned as full objects
-        const tags = await db.collection('tags').find({}).toArray();
-        const tagMap = new Map(tags.map(tag => [tag._id.toString(), tag]));
+        const allTags = await db.collection('tags').find({}).toArray();
+        const tagMap = new Map(allTags.map(tag => [tag._id.toString(), tag]));
         if (Array.isArray(recipe.tags)) {
             recipe.tags = recipe.tags.map(tag => {
                 // If tag is already an object with name, keep it; else, look up
@@ -309,12 +381,12 @@ User query: "${q}"
             model: MODEL,
             contents: prompt,
             responseMimeType: "application/json"
-        });  
+        });
 
         let text = aiResponse.text;
         console.log(text);
         // remove code fences, if any
-        text = text.replace(/```json/g, "").replace(/```/g, "");      
+        text = text.replace(/```json/g, "").replace(/```/g, "");
 
         let search;
         try {
@@ -339,45 +411,10 @@ User query: "${q}"
             tagIds = tagDocs.map(t => t._id);
         }
 
-        // =========================================
-        // BUILD AGGREGATION PIPELINE
-        // =========================================
-        const pipeline = [];
-
-        // 2. Lookup actual tag names (join)
-        pipeline.push({
-            $lookup: {
-                from: "tags",
-                localField: "tags",
-                foreignField: "_id",
-                as: "tagObjects"
-            }
-        });
-
-        // 3. Add score and project fields
-        pipeline.push({
-            $project: {
-                name: 1,
-                ingredients: 1,
-                cuisine: 1,
-                cooking_duration: 1,
-                difficulty: 1,
-                image_url: 1,
-                steps: 1,
-                description: 1,
-                user_id: 1,
-                tags: 1,
-                tagObjects: 1
-            }
-        });
-
-        // =========================================
-        // APPLY AI FILTERS (LENIENT, VIA $or)
-        // =========================================
-
         // Helper to normalize a value that may be a string or array of strings
         const toStringArray = (value) => {
             if (!value) return [];
+            // if it is an array, remove null values, else convert to array and remove null values 
             return Array.isArray(value) ? value.filter(Boolean) : [value].filter(Boolean);
         };
 
@@ -387,105 +424,36 @@ User query: "${q}"
             return arr.length > 0 ? arr.join("|") : "";
         };
 
-        // Helper to build an array of case-insensitive regexes from a string or array of strings
-        const toRegexArray = (value) => {
-            const arr = toStringArray(value);
-            return arr.map((v) => new RegExp(v, "i"));
-        };
+        // Cuisine: may be string or array
+        const cuisines = search.cuisine ? toStringArray(search.cuisine) : [];
 
-        const aiFilters = [];
+        // Ingredients: may already be an array of strings
+        const aiIngredients = search.ingredients && search.ingredients.length > 0
+            ? toStringArray(search.ingredients)
+            : undefined;
 
-        // Cuisine (handle string or array of cuisines) - array membership, no regex
-        if (search.cuisine) {
-            const cuisinesArray = toStringArray(search.cuisine);
-
-            if (cuisinesArray.length > 0) {
-                aiFilters.push({
-                    "cuisine.name": {
-                        $in: cuisinesArray
-                    }
-                });
-            }
-        }
-
-        // Tag name filtering (after lookup) - any matching tag
-        if (search.tags?.length > 0 && tagIds.length > 0) {
-            aiFilters.push({
-                tagObjects: {
-                    $elemMatch: {
-                        _id: { $in: tagIds }
-                    }
-                }
-            });
-        }
-
-        // Ingredients (single string or array of strings) - array membership, no regex
-        if (search.ingredients) {
-            const ingredientsArray = toStringArray(search.ingredients);
-
-            if (ingredientsArray.length > 0) {
-                aiFilters.push({
-                    ingredients: {
-                        $in: ingredientsArray
-                    }
-                });
-            }
-        }
-
-        // Name keywords (single string or array)
-        if (search.nameKeywords) {
+        // Name keywords: map to name search pattern
+        let namePattern;
+        if (search.nameKeywords?.length > 0) {
             const pattern = toRegexPattern(search.nameKeywords);
-
             if (pattern) {
-                aiFilters.push({
-                    name: { $regex: pattern, $options: "i" }
-                });
+                namePattern = pattern;
             }
         }
 
-        // Description keywords (single string or array)
-        if (search.descriptionKeywords) {
-            const pattern = toRegexPattern(search.descriptionKeywords);
-
-            if (pattern) {
-                aiFilters.push({
-                    description: { $regex: pattern, $options: "i" }
-                });
-            }
-        }
-
-        // Cooking time (single string or array)
-        if (search.cookingTime) {
-            const pattern = toRegexPattern(search.cookingTime);
-
-            if (pattern) {
-                aiFilters.push({
-                    cooking_duration: {
-                        $regex: pattern,
-                        $options: "i" }
-                });
-            }
-        }
-
-        // Combine all AI filters into a single, lenient $match
-        if (aiFilters.length > 0) {
-            pipeline.push({
-                $match: {
-                    $or: aiFilters
-                }
-            });
-        }
-
-        // 4. Sort by full-text score
-        pipeline.push({
-            $sort: { name: 1 }
+        // Build the search query
+        const mongoQuery = buildRecipeSearchQuery({
+            tagIds,
+            cuisines,
+            ingredients: aiIngredients,
+            name: namePattern
         });
 
         // =========================================
-        // RUN THE PIPELINE
+        // RUN THE QUERY
         // =========================================
         const docs = await db.collection("recipes")
-            .aggregate(pipeline)
+            .find(mongoQuery)
             .toArray();
 
         res.json({
