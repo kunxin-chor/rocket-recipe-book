@@ -6,16 +6,18 @@ const { verifyToken } = require('../middlewares');
 const { ai, MODEL } = require('../gemini');
 
 function buildRecipeSearchQuery({ tagIds, cuisines, ingredients, name }) {
-    const query = {};
+    const conditions = [];
 
     if (Array.isArray(tagIds) && tagIds.length > 0) {
-        query.tags = {
-            $in: tagIds.map(tag => tag instanceof ObjectId ? tag : new ObjectId(tag))
-        };
+        conditions.push({
+            tags: {
+                $in: tagIds.map(tag => tag instanceof ObjectId ? tag : new ObjectId(tag))
+            }
+        });
     }
 
     if (Array.isArray(cuisines) && cuisines.length > 0) {
-        query['cuisine.name'] = { $in: cuisines };
+        conditions.push({ 'cuisine.name': { $in: cuisines } });
     }
 
     if (ingredients) {
@@ -29,16 +31,17 @@ function buildRecipeSearchQuery({ tagIds, cuisines, ingredients, name }) {
             .map(i => new RegExp(i, "i"));
 
         if (patterns.length > 0) {
-            query.ingredients = { $in: patterns };
+            conditions.push({ ingredients: { $in: patterns } });
         }
     }
 
     if (name) {
-        query.name = { $regex: name, $options: 'i' };
+        conditions.push({ name: { $regex: name, $options: 'i' } });
     }
 
-
-    return query;
+    if (conditions.length === 0) return {};
+    if (conditions.length === 1) return conditions[0];
+    return { $or: conditions };
 }
 
 /**
@@ -309,69 +312,34 @@ router.get("/ai/recipe-search", async function (req, res) {
         // UPDATED AI SCHEMA (AI RETURNS TAG NAMES, NOT OIDs)
         // ====================================================
         const prompt = `
-You are a data-extraction assistant.
-Convert the user's food description into a structured MongoDB search object.
+Extract recipe search parameters from the user's natural language query.
 
-Here are the existing options in the database:
-- Available cuisines: [${cuisineNames.join(", ")}]
-- Available tags: [${tagNames.join(", ")}]
-- Available difficulties: [${difficulties.join(", ")}]
+Available database options:
+- Cuisines: [${cuisineNames.join(", ")}]
+- Tags: [${tagNames.join(", ")}]
+- Difficulties: [${difficulties.join(", ")}]
 
-You MUST actively reason over these lists when deciding what to output.
-When the user mentions a broad region or category (for example, "Asian food" or "Western food"), you must:
-- Look at the available cuisines and pick one or more specific cuisines that belong to that region (e.g. Japanese, Chinese, Thai, Indian, Korean for "Asian" if they are present in the list).
-- Optionally also include the region word itself (e.g. "Asian") in tags or descriptionKeywords if it is helpful.
-- Prefer recall: it is better to include several plausible cuisines/tags from the lists than to omit a reasonable match.
+Instructions:
+- Match cuisines and tags from the available lists above
+- For broad categories (e.g., "Asian food"), include ALL matching cuisines: ["Chinese", "Japanese", "Thai", "Korean", "Indian"]
+- Extract ingredients, cooking time, and keywords from the query
+- Be generous with matches - prefer recall over precision
 
-For example, if the user says "I want Asian food", you could output:
+Return JSON with this structure:
 {
-  "cuisine": "Japanese",
-  "tags": ["Asian", "Sushi"],
-  "ingredients": [...],
-  "nameKeywords": [...],
-  "descriptionKeywords": [...],
-  "cookingTime": [...]
-}
-or
-{
-  "cuisine": ["Chinese", "Thai"],
-  "tags": ["Asian", "Noodle"],
-  "ingredients": [...],
-  "nameKeywords": [...],
-  "descriptionKeywords": [...],
-  "cookingTime": [...]
+  "cuisine": string or string[] or null,
+  "tags": string[],
+  "ingredients": string[],
+  "nameKeywords": string[],
+  "descriptionKeywords": string[],
+  "cookingTime": string or null
 }
 
-Follow this JSON Schema exactly:
-
-{
-  "type": "object",
-  "properties": {
-    "cuisine": { "type": ["string", "null"] },
-    "tags": { "type": "array", "items": { "type": "string" } },
-    "ingredients": { "type": "array", "items": { "type": "string" } },
-    "nameKeywords": { "type": "array", "items": { "type": "string" } },
-    "descriptionKeywords": { "type": "array", "items": { "type": "string" } },
-    "cookingTime": { "type": ["string", "null"] }
-  },
-  "required": [
-    "cuisine",
-    "tags",
-    "ingredients",
-    "nameKeywords",
-    "descriptionKeywords",
-    "cookingTime"
-  ]
-}
+Example: "I want Asian food" → { "cuisine": ["Chinese", "Japanese", "Thai", "Korean", "Indian"], "tags": ["Asian"], ... }
 
 Rules:
-- All fields must be present.
-- Use null for missing cuisine or cookingTime.
-- Use empty arrays when nothing is detected.
-- "tags" must be tag NAMES (not ObjectIds).
-- You MUST output a single JSON object only.
-- Do NOT include any explanations, comments, or surrounding text.
-- Do NOT wrap the JSON in code fences or backticks.
+- All fields required (use null or [] when nothing found)
+- Output ONLY valid JSON, no text or code fences
 
 User query: "${q}"
 `;
@@ -449,6 +417,7 @@ User query: "${q}"
             name: namePattern
         });
 
+        console.log(mongoQuery);
         // =========================================
         // RUN THE QUERY
         // =========================================
